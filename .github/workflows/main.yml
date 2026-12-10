@@ -1,0 +1,87 @@
+name: release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: write
+env:
+  CNF_URL: https://git.gtahub.st/maximaster3557/cnf-larp-arc-b580/releases/download/v2026.12.07-b580-v4.1/cnf-larp-arc-b580-v20261207-v4.1-win64.zip
+  CNF_SHA: 75D32E72D11C7CA0F874639D1648FF6FC2CE3EA9606B1EC31E4DC9FF7F86D136
+  DXC_URL: https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2609/dxc_2026_09_29.zip
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain (version from rust-toolchain.toml)
+        working-directory: larp-src
+        run: |
+          $ch = (Select-String -Path rust-toolchain.toml -Pattern 'channel\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          rustup toolchain install $ch --profile minimal --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "rustup failed" }
+
+      - name: DXC shader compiler
+        run: |
+          curl.exe -L --fail --retry 3 -o dxc.zip $env:DXC_URL
+          if ($LASTEXITCODE -ne 0) { throw "DXC download failed" }
+          New-Item -ItemType Directory -Force dxc | Out-Null
+          tar -xf dxc.zip -C dxc
+          $exe = Join-Path $PWD 'dxc\bin\x64\dxc.exe'
+          if (-not (Test-Path $exe)) { throw "dxc.exe not found" }
+          "DXC=$exe" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Build larp.exe and shader-replace
+        working-directory: larp-src
+        run: |
+          cargo build --release --locked -p larp
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+
+      - name: cnf v4.1 base (checksum-checked)
+        run: |
+          curl.exe -L --fail --retry 3 -o cnf.zip $env:CNF_URL
+          if ($LASTEXITCODE -ne 0) { throw "cnf download failed" }
+          if ((Get-FileHash cnf.zip -Algorithm SHA256).Hash -ne $env:CNF_SHA) { throw "cnf zip checksum differs" }
+          New-Item -ItemType Directory -Force cnf | Out-Null
+          tar -xf cnf.zip -C cnf
+
+      - name: Assemble the portable folder
+        run: |
+          $name = "larp-b390-portable-" + ($env:GITHUB_REF_NAME -replace '[^A-Za-z0-9._-]', '_')
+          $out = Join-Path $PWD "dist\$name"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $exe = Get-ChildItem cnf -Recurse -Filter larp.exe | Where-Object { $_.Directory.Name -eq 'bin' } | Select-Object -First 1
+          if (-not $exe) { throw "no bin\larp.exe in the cnf zip" }
+          Copy-Item "$($exe.Directory.Parent.FullName)\*" $out -Recurse -Force
+          Copy-Item larp-src\target\release\larp.exe "$out\bin\larp.exe" -Force
+          if (Test-Path "$out\bin\shader-replace") { Remove-Item "$out\bin\shader-replace" -Recurse -Force }
+          Copy-Item larp-src\target\shader-replace "$out\bin\shader-replace" -Recurse -Force
+          Copy-Item launch\* $out -Force
+          Copy-Item README.md, LICENSE.txt, CHANGES-b390.txt $out -Force
+          Copy-Item patches "$out\patches" -Recurse -Force
+          Push-Location $out
+          Get-ChildItem -Recurse -File | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash, (Resolve-Path $_.FullName -Relative) } | Out-File SHA256SUMS.txt -Encoding ascii
+          Pop-Location
+          Push-Location dist
+          tar -a -c -f "$name.zip" $name
+          Pop-Location
+          "ZIP=dist/$name.zip" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: larp-b390-portable
+          path: ${{ env.ZIP }}
+
+      - name: Publish release asset (tags only)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.ZIP }}
+          body: |
+            Portable larp-b390 (cnf v4.1 base + b390 changes). Unzip anywhere, run Play.cmd.
+            Cache, shaders, saves, settings, logs and temp files all stay in the unzipped folder.
+            Needs your own game dump. Optional add-ons (OptiScaler, XMX upscaler, XeFG 1.3.1) are a separate asset: larp-b390-addons.zip.
