@@ -1,0 +1,13 @@
+# One switch per line, NAME=VALUE. Lines starting with # are skipped. Remove the # to use one.
+# Read by Play.cmd; these win over the automatic defaults.
+#NO_OPTISCALER=1
+#LARP_XESS_FG=0
+#LARP_TEXTURE_DETAIL=2
+#LARP_KEPT_MIPS_MB=128
+#LARP_RESOLUTION=720p
+#LARP_NO_HOLD=1
+#LARP_PIPELINE_WAIT_MS=0
+#LARP_BARRIER_NARROW=0
+#LARP_ASYNC_COMPUTE=0
+#LARP_SKIP_INTRO=0
+#LARP_D3D12_DRED=1

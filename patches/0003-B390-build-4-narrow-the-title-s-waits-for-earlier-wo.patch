@@ -1,0 +1,167 @@
+From dd41318dd390e30e2d9ccc181c5359391c20e533 Mon Sep 17 00:00:00 2001
+From: larp-b390 <local@localhost>
+Date: Wed, 9 Dec 2026 19:55:23 -0500
+Subject: [PATCH 3/4] B390 build 4: narrow the title's waits for earlier work,
+ count barrier kinds
+
+Build 3's narrowing changed no barrier: the title's barrier groups carry
+precise stages. The pipeline sync 0x420 (wait for earlier work) is always a
+full ALL->ALL drain; with LARP_BARRIER_NARROW it now waits for compute
+shading only when only compute dispatches came since the list's last full
+wait. A log line every 20 s counts barrier calls, those with ALL before or
+after, the waits, and how many of each were narrowed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/larp-gpu/src/barriers.rs | 92 +++++++++++++++++++++++++++++----
+ crates/larp-gpu/src/list.rs     |  4 --
+ 2 files changed, 81 insertions(+), 15 deletions(-)
+
+diff --git a/crates/larp-gpu/src/barriers.rs b/crates/larp-gpu/src/barriers.rs
+index bad9626..5a71f9d 100644
+--- a/crates/larp-gpu/src/barriers.rs
++++ b/crates/larp-gpu/src/barriers.rs
+@@ -1148,15 +1148,72 @@ fn dedup_globals(kept: &mut Vec<Global>) {
+     }
+ }
+ 
++/// Whether a list's bits say only compute dispatches came since its last full barrier or wait.
++fn narrow_compute_only(bits: u8) -> bool {
++    bits & NARROW_CLEAN != 0 && bits & NARROW_OTHER == 0 && bits & NARROW_COMPUTE != 0
++}
++
++/// `LARP_BARRIER_NARROW` counters ([`narrow_count`]): title barrier calls, of them narrowed; the
++/// title's waits for earlier work, of them narrowed; barrier calls with a global barrier whose
++/// SyncBefore has ALL, whose SyncAfter has ALL; barrier calls on a clean list, and on one where
++/// other work came since.
++const NARROW_CALLS: usize = 0;
++const NARROW_SYNC_WAITS: usize = 2;
++const NARROW_ALL_BEFORE: usize = 4;
++const NARROW_ALL_AFTER: usize = 5;
++const NARROW_ON_CLEAN: usize = 6;
++const NARROW_AFTER_OTHER: usize = 7;
++static NARROW_COUNTS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
++
++/// Counts one of `kind` (and, if `narrowed`, of the next), and every 20 s logs the counts so far.
++fn narrow_count(kind: usize, narrowed: bool) {
++    use std::sync::atomic::Ordering::Relaxed;
++    NARROW_COUNTS[kind].fetch_add(1, Relaxed);
++    if narrowed && kind + 1 < NARROW_COUNTS.len() {
++        NARROW_COUNTS[kind + 1].fetch_add(1, Relaxed);
++    }
++    if kind != NARROW_CALLS && kind != NARROW_SYNC_WAITS {
++        return;
++    }
++    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
++    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++    let now = START.get_or_init(std::time::Instant::now).elapsed().as_secs();
++    let last = LAST.load(Relaxed);
++    if now < last + 20 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
++        return;
++    }
++    let c = NARROW_COUNTS.each_ref().map(|n| n.load(Relaxed));
++    tracing::info!(
++        barrier_calls = c[0],
++        narrowed = c[1],
++        with_all_before = c[4],
++        with_all_after = c[5],
++        on_clean_list = c[6],
++        after_other_work = c[7],
++        waits_for_earlier_work = c[2],
++        waits_narrowed = c[3],
++        "barriers so far (LARP_BARRIER_NARROW)"
++    );
++}
++
+ /// A title call's global barriers: narrowed where only compute dispatches came since the list's last
+ /// full barrier; the list's bits set for the next call.
+ fn narrow(list: &HostList, kept: &mut [Global]) {
+-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+-    static CALLS: AtomicU64 = AtomicU64::new(0);
+-    static NARROWED: AtomicU64 = AtomicU64::new(0);
+     let bits = list.narrow_bits();
+     let clean = bits & NARROW_CLEAN != 0;
+-    let compute_only = clean && bits & NARROW_OTHER == 0 && bits & NARROW_COMPUTE != 0;
++    let compute_only = narrow_compute_only(bits);
++    if kept.iter().any(|g| g.sync[0] & SYNC_ALL != 0) {
++        narrow_count(NARROW_ALL_BEFORE, false);
++    }
++    if kept.iter().any(|g| g.sync[1] & SYNC_ALL != 0) {
++        narrow_count(NARROW_ALL_AFTER, false);
++    }
++    if clean {
++        narrow_count(NARROW_ON_CLEAN, false);
++    }
++    if bits & NARROW_OTHER != 0 {
++        narrow_count(NARROW_AFTER_OTHER, false);
++    }
+     let mut narrowed = false;
+     if compute_only {
+         for g in kept.iter_mut() {
+@@ -1173,11 +1230,7 @@ fn narrow(list: &HostList, kept: &mut [Global]) {
+     let in_flight = if clean { bits & (NARROW_COMPUTE | NARROW_OTHER) } else { NARROW_OTHER };
+     let cleans = kept.iter().any(|g| g.sync[1] & SYNC_ALL != 0 && narrow_covers(g.sync[0], in_flight));
+     list.narrow_set(if cleans { NARROW_CLEAN } else if clean { bits } else { 0 });
+-    let n = CALLS.fetch_add(1, Relaxed) + 1;
+-    let m = NARROWED.fetch_add(u64::from(narrowed), Relaxed) + u64::from(narrowed);
+-    if n % 200_000 == 0 {
+-        tracing::info!(calls = n, narrowed = m, share = format_args!("{:.1} %", m as f64 * 100.0 / n as f64), "barriers: title calls narrowed to compute work so far (LARP_BARRIER_NARROW)");
+-    }
++    narrow_count(NARROW_CALLS, narrowed);
+ }
+ 
+ /// A legacy transition of the title's (`ResourceBarrier`) of title texture
+@@ -1201,16 +1254,33 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
+ }
+ 
+ /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
+-/// global barrier ALL / COMMON to ALL / COMMON.
++/// global barrier ALL / COMMON to ALL / COMMON. B390 build,
++/// `LARP_BARRIER_NARROW`: where only compute dispatches came since the list's
++/// last full wait, it waits for compute shading (and its writes) only. Either
++/// way nothing is in flight behind it: the list is clean.
+ pub(crate) fn sync_wait(list: &HostList) {
+     list.noted_barrier();
+     #[cfg(feature = "diagnostics")]
+     crate::passes::by(stats::SITE_SYNC);
+-    record(&list.list7, &[FULL], &[]);
++    let narrowed = narrow_on() && narrow_compute_only(list.narrow_bits());
++    if narrowed {
++        record(&list.list7, &[SYNC_WAIT_COMPUTE], &[]);
++    } else {
++        record(&list.list7, &[FULL], &[]);
++    }
++    if narrow_on() {
++        list.narrow_set(NARROW_CLEAN);
++        narrow_count(NARROW_SYNC_WAITS, narrowed);
++    }
+     #[cfg(feature = "diagnostics")]
+     recorded(list, stats::SITE_SYNC);
+ }
+ 
++/// [`sync_wait`] after compute dispatches alone: compute shading and the
++/// accesses compute work has, before; everything after.
++const SYNC_WAIT_COMPUTE: Global =
++    Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL], access: [NARROW_ACCESS, ACCESS_COMMON] };
++
+ /// The title's wait for earlier work as [`sync_wait`] records it, into
+ /// `list`, a list of ours; the error of its cast to
+ /// `ID3D12GraphicsCommandList7` if that fails (the host device's lists
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index 973098f..9e804d5 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -2235,10 +2235,6 @@ extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64
+         #[cfg(feature = "diagnostics")]
+         crate::barriers::sync_seen(list, false, flags, control, "a global barrier ALL>ALL access COMMON>COMMON");
+         crate::barriers::sync_wait(list);
+-        // (It waits for everything before it: `LARP_BARRIER_NARROW` starts clean.)
+-        if crate::barriers::narrow_on() {
+-            list.narrow_set(crate::barriers::NARROW_CLEAN);
+-        }
+         #[cfg(feature = "diagnostics")]
+         crate::barriers::title_ordered_indirect(list);
+     }
+-- 
+2.56.1.windows.2
+

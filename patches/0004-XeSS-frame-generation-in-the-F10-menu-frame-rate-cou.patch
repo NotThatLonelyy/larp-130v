@@ -1,0 +1,239 @@
+From 6d82557ea333693f1cf5da84f80b1278f85600fd Mon Sep 17 00:00:00 2001
+From: larp-b390 <local@localhost>
+Date: Wed, 9 Dec 2026 20:59:34 -0500
+Subject: [PATCH 4/4] XeSS frame generation in the F10 menu; frame rate counter
+ shows XeFG's
+
+- F10 Picture: "XeSS frame generation" off/2x/3x/4x (settings.ini xess_frame_generation),
+  taken at the next start; LARP_XESS_FG still wins over it. Status line says whether it
+  generates, waits for inputs, or why it did not start.
+- The F9 counters (one-line and panel) count XeFG's generated frames: Intel's swap chain
+  presents them itself, as Streamline's does.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/larp-game/src/settings.rs    | 15 ++++++++++
+ crates/larp-gpu/src/lib.rs          |  2 +-
+ crates/larp-gpu/src/overlay/perf.rs |  8 +++++
+ crates/larp-gpu/src/xefg.rs         | 45 +++++++++++++++++++++++++++--
+ crates/larp-hle/src/settings.rs     | 11 +++++++
+ 5 files changed, 78 insertions(+), 3 deletions(-)
+
+diff --git a/crates/larp-game/src/settings.rs b/crates/larp-game/src/settings.rs
+index c6e156a..94f9aa6 100644
+--- a/crates/larp-game/src/settings.rs
++++ b/crates/larp-game/src/settings.rs
+@@ -50,6 +50,9 @@ pub enum Target {
+     FrameGeneration,
+     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
+     FrameGenerator,
++    /// Intel XeSS frame generation's multiplier (`larp_gpu::xefg`): 0 off, 2 to 4.
++    /// Taken at the next start (Intel's swap chain is made with the window's).
++    XessFrameGeneration,
+     /// The levels below the title's choice every streamed texture is asked
+     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
+     TextureDetail,
+@@ -85,6 +88,7 @@ impl Target {
+             Target::AntiLag2 => Some("off"),
+             Target::FrameGeneration => Some("off"),
+             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
++            Target::XessFrameGeneration => Some("off"),
+             Target::TextureDetail => Some("full"),
+             Target::NvapiCvv => Some("off"),
+             Target::Language => Some("en"),
+@@ -107,6 +111,7 @@ impl Target {
+             | Target::Exposure
+             | Target::FrameGeneration
+             | Target::FrameGenerator
++            | Target::XessFrameGeneration
+             | Target::TextureDetail
+             | Target::NvapiCvv
+             | Target::FirstPerson
+@@ -391,6 +396,16 @@ pub const SETTINGS: &[Setting] = &[
+         when: When::Now,
+         env: Some("LARP_FRAME_GENERATOR"),
+     },
++    Setting {
++        key: "xess_frame_generation",
++        page: Page::Picture,
++        label: "XeSS frame generation",
++        about: "Intel XeSS frame generation (XeFG) with XeLL low latency: one to three pictures made between the title's frames (2x to 4x) by Intel's swap chain, from the frame without its interface. Works with any upscaler; the frame generation above stays off while it runs. libxess_fg.dll 1.3 or later and libxell.dll in xess\\ beside larp.exe.",
++        target: Target::XessFrameGeneration,
++        choices: &[c("off", 0.0), c("2x", 2.0), c("3x", 3.0), c("4x", 4.0)],
++        when: When::Start("Intel's swap chain is made once, with the window's"),
++        env: Some("LARP_XESS_FG"),
++    },
+     Setting {
+         key: "reflex",
+         page: Page::Picture,
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index 0f4a453..6e06a24 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -58,7 +58,7 @@ pub mod slfg;
+ pub mod ffx;
+ pub mod fsr;
+ pub mod xess;
+-mod xefg;
++pub mod xefg;
+ mod fsrfg;
+ mod mvfg;
+ pub mod capture;
+diff --git a/crates/larp-gpu/src/overlay/perf.rs b/crates/larp-gpu/src/overlay/perf.rs
+index cb1a3f3..8b843c7 100644
+--- a/crates/larp-gpu/src/overlay/perf.rs
++++ b/crates/larp-gpu/src/overlay/perf.rs
+@@ -138,6 +138,14 @@ fn session(t: u32) -> u32 {
+ /// AMD's (one added to each), and whether Streamline presents the generated frames (our presents
+ /// then count only the title's).
+ pub(super) fn generation() -> (u32, &'static str, bool, bool) {
++    // Intel's swap chain presents the generated frames itself, as Streamline's does: our presents
++    // count only the title's.
++    if crate::xefg::presents() {
++        return match crate::xefg::status() {
++            Some((_, shown_each)) => (shown_each, "XeSS", false, true),
++            None => (0, "", false, true),
++        };
++    }
+     if crate::slfg::live() {
+         let n = crate::slfg::shown_per_frame();
+         return if n > 1 { (n, "DLSS", false, true) } else { (0, "", false, true) };
+diff --git a/crates/larp-gpu/src/xefg.rs b/crates/larp-gpu/src/xefg.rs
+index 1718a1f..f74c43e 100644
+--- a/crates/larp-gpu/src/xefg.rs
++++ b/crates/larp-gpu/src/xefg.rs
+@@ -160,10 +160,47 @@ fn parse_multiplier(raw: Option<&str>) -> u32 {
+         .unwrap_or(0)
+ }
+ 
+-/// The multiplier asked for (`LARP_XESS_FG`: 2 to 4; default/anything else: 0 = off).
++/// The F10 menu's `xess_frame_generation` (settings.ini), given at load before the device is made:
++/// 0 off, 2 to 4. `LARP_XESS_FG` wins over it.
++static MENU: AtomicU32 = AtomicU32::new(0);
++
++/// The menu's choice (`larp_hle::settings`): read once, when the window's swap chain is made, so a
++/// change in the menu while the game runs is taken at the next start.
++pub fn ask(multiplier: u32) {
++    MENU.store(if (2..=4).contains(&multiplier) { multiplier } else { 0 }, Relaxed);
++}
++
++/// The multiplier asked for (`LARP_XESS_FG`: 2 to 4, else the menu's; default/anything else: 0 = off).
+ fn asked() -> u32 {
+     static ASKED: OnceLock<u32> = OnceLock::new();
+-    *ASKED.get_or_init(|| parse_multiplier(std::env::var("LARP_XESS_FG").ok().as_deref()))
++    *ASKED.get_or_init(|| match std::env::var("LARP_XESS_FG") {
++        Ok(v) if !v.trim().is_empty() => parse_multiplier(Some(&v)),
++        _ => MENU.load(Relaxed),
++    })
++}
++
++/// Why XeSS frame generation is not presenting (for the menu), once it was tried.
++static FAILED: Mutex<Option<String>> = Mutex::new(None);
++
++fn failed(why: impl Into<String>) {
++    *FAILED.lock().unwrap_or_else(|e| e.into_inner()) = Some(why.into());
++}
++
++/// The F10 menu's status line for XeSS frame generation.
++pub fn menu_status() -> String {
++    if let Some((v, each)) = status() {
++        return format!("generating: XeSS-FG {v}, {each} pictures to each frame");
++    }
++    if presents() {
++        return format!("on ({}x asked), waiting for the frame's inputs", asked());
++    }
++    if let Some(why) = FAILED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
++        return format!("not running: {why}");
++    }
++    match MENU.load(Relaxed) {
++        0 => "off".to_owned(),
++        n => format!("{n}x from the next start"),
++    }
+ }
+ 
+ /// XeSS frame generation is asked for in this run (the upscaler dispatch then gathers its inputs).
+@@ -285,6 +322,7 @@ fn api() -> Option<&'static Api> {
+         Err(why) => {
+             static SAID: AtomicBool = AtomicBool::new(false);
+             if !SAID.swap(true, Relaxed) {
++                failed(format!("its libraries did not load: {why}"));
+                 tracing::warn!(why, "XeSS frame generation: not loaded; frames are presented as they are");
+             }
+             None
+@@ -408,6 +446,7 @@ pub(crate) fn swap_chain(
+     // SAFETY: the host device and output handle pointer.
+     let xell_code = unsafe { (api.xell_create)(device.as_raw(), &mut xell) };
+     if xell_code != SUCCESS || xell.is_null() {
++        failed(format!("XeLL context not made ({xell_code})"));
+         tracing::warn!(code = xell_code, "XeSS frame generation: XeLL context could not be made; presenting without it");
+         return None;
+     }
+@@ -426,6 +465,7 @@ pub(crate) fn swap_chain(
+     // SAFETY: live D3D12 device and output handle pointer.
+     let fg_code = unsafe { (api.create)(device.as_raw(), &mut fg) };
+     if fg_code != SUCCESS || fg.is_null() {
++        failed(format!("not supported on this device ({fg_code})"));
+         tracing::warn!(code = fg_code, "XeSS frame generation: not supported on this device; presenting without it");
+         return None;
+     }
+@@ -456,6 +496,7 @@ pub(crate) fn swap_chain(
+         }
+     };
+     if code != SUCCESS || chain.is_null() {
++        failed(format!("its swap chain not made ({code})"));
+         tracing::warn!(code, "XeSS frame generation: its swap chain could not be made; presenting without it");
+         return None;
+     }
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index 26492af..60b45f9 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -294,6 +294,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
+             "2" if s.target == Target::TextureDetail => Some(2.0),
+             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+         },
++        Target::XessFrameGeneration => match text.trim().to_ascii_lowercase().trim_end_matches('x') {
++            "0" | "off" | "false" | "no" => Some(0.0),
++            "2" => Some(2.0),
++            "3" => Some(3.0),
++            "4" => Some(4.0),
++            _ => None,
++        },
+         Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
+             "0" | "off" | "false" | "no" => Some(0.0),
+             "1" | "on" | "true" | "yes" => Some(1.0),
+@@ -341,6 +348,7 @@ fn ours(target: Target, value: Option<f64>) {
+         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
+         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
+         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
++        Target::XessFrameGeneration => larp_gpu::xefg::ask(value.map_or(0, |v| v as u32)),
+         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
+         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+         Target::Language => {
+@@ -396,6 +404,7 @@ fn ours_status(target: Target) -> String {
+         Target::HudPlacement | Target::HudScale => String::new(),
+         Target::FrameGenerator => larp_gpu::dlssfg::status(),
+         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
++        Target::XessFrameGeneration => larp_gpu::xefg::menu_status(),
+         Target::NvapiCvv => larp_gpu::nvapi::status(),
+         Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+     }
+@@ -816,6 +825,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
+             | Target::Exposure
+             | Target::FrameGeneration
+             | Target::FrameGenerator
++            | Target::XessFrameGeneration
+             | Target::TextureDetail
+             | Target::NvapiCvv
+             | Target::FirstPerson
+@@ -863,6 +873,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
+             | Target::Exposure
+             | Target::FrameGeneration
+             | Target::FrameGenerator
++            | Target::XessFrameGeneration
+             | Target::TextureDetail
+             | Target::NvapiCvv
+             | Target::FirstPerson
+-- 
+2.56.1.windows.2
+

@@ -1,0 +1,981 @@
+From b3e64de73afdd532c3393918e63a097a6efd67e4 Mon Sep 17 00:00:00 2001
+From: larp-b390 <local@localhost>
+Date: Wed, 9 Dec 2026 19:33:32 -0500
+Subject: [PATCH 2/4] B390 build 3: narrowed barriers, scoped mesh rest,
+ size-based list cuts, async compute
+
+- LARP_BARRIER_NARROW=1 (from larp-frontier): title barriers after only compute
+  work wait for compute shading, not the whole GPU; duplicate globals dropped.
+- LARP_MESH_REST=scoped: a vertex pipeline replaces a mesh pipeline directly; the
+  rest pipeline is made on the mesh pipeline's root signature, so root
+  arguments are not re-sent.
+- LARP_LIST_CUT_BYTES: cut title lists by estimated command bytes (binds
+  charged as recorded) instead of fixed units.
+- LARP_ASYNC_COMPUTE=1: keep the title's 5 recording threads so its async
+  compute stays on.
+- Direct feed off unless LARP_DIRECT_FEED=1.
+
+All off unless asked; the larp-b390 series-s-build3.cmd launcher turns them on.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ apps/larp/src/subrender.rs       |  10 +++
+ crates/larp-gpu/src/barriers.rs  | 104 ++++++++++++++++++++++++
+ crates/larp-gpu/src/dlss.rs      |   1 +
+ crates/larp-gpu/src/draw.rs      |  49 +++++++++++-
+ crates/larp-gpu/src/fsr.rs       |   1 +
+ crates/larp-gpu/src/host.rs      |  80 +++++++++++++++++--
+ crates/larp-gpu/src/list.rs      | 104 ++++++++++++++++++++++--
+ crates/larp-gpu/src/mesh_rest.rs | 131 +++++++++++++++++++++++++++++--
+ crates/larp-gpu/src/xess.rs      |   1 +
+ 9 files changed, 458 insertions(+), 23 deletions(-)
+
+diff --git a/apps/larp/src/subrender.rs b/apps/larp/src/subrender.rs
+index 8b6f913..5e24e01 100644
+--- a/apps/larp/src/subrender.rs
++++ b/apps/larp/src/subrender.rs
+@@ -621,8 +621,18 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
+ 
+ /// The recording threads to run, if more than the build's: what
+ /// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
++///
++/// B390 build: `LARP_ASYNC_COMPUTE=1` (with `LARP_SUBRENDER_WORKERS`
++/// unset) keeps the title's own five, so that its async compute stays on
++/// (more threads turn it off: the module's notes) and its compute passes run
++/// on the host's compute queue beside the graphics queue's work, where the
++/// card is the bottleneck and the recording threads are not.
+ fn asked(most: usize) -> Option<usize> {
+     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
++        if std::env::var("LARP_ASYNC_COMPUTE").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true")) {
++            tracing::info!("recording threads: the title keeps its {BUILT}, and its async compute stays on (LARP_ASYNC_COMPUTE=1)");
++            return None;
++        }
+         return (most > BUILT).then_some(most);
+     };
+     match text.trim().parse::<usize>() {
+diff --git a/crates/larp-gpu/src/barriers.rs b/crates/larp-gpu/src/barriers.rs
+index 3444c80..bad9626 100644
+--- a/crates/larp-gpu/src/barriers.rs
++++ b/crates/larp-gpu/src/barriers.rs
+@@ -99,6 +99,8 @@ pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
+ // D3D12_BARRIER_ACCESS bits.
+ pub(crate) const ACCESS_COMMON: u32 = 0;
+ pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
++/// `D3D12_BARRIER_ACCESS_CONSTANT_BUFFER` (B390 build: `narrow`).
++const ACCESS_CONSTANT_BUFFER: u32 = 0x8;
+ const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
+ pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
+ pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
+@@ -1055,6 +1057,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
+         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
+             list.twin_out(&read.copies[*at], twin, *sub);
+         }
++        if narrow_on() {
++            // (A twin's pass is a draw: other work before this call.)
++            if read.twins.iter().any(|t| !t.0) {
++                work(list, false);
++            }
++            dedup_globals(&mut read.kept);
++            narrow(list, &mut read.kept);
++        }
+         if !(read.kept.is_empty() && read.textures.is_empty()) {
+             if !read.kept.is_empty() {
+                 list.noted_barrier();
+@@ -1068,6 +1078,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
+         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
+             list.twin_in(&read.copies[*at], twin, *sub);
+         }
++        if read.twins.iter().any(|t| t.0) {
++            work(list, false);
++        }
+         // (The list holds the textures from here: `HostList::stated`.)
+         read.textures.clear();
+         read.copies.clear();
+@@ -1076,6 +1089,97 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
+     })
+ }
+ 
++/// B390 build, `LARP_BARRIER_NARROW` (ported from larp-frontier): the list's last title barrier
++/// left nothing before it in flight (a global barrier whose SyncBefore covered what could be and
++/// whose SyncAfter is ALL).
++pub(crate) const NARROW_CLEAN: u8 = 1;
++/// Since the list's last title barrier: compute dispatches recorded.
++pub(crate) const NARROW_COMPUTE: u8 = 2;
++/// Since the list's last title barrier: other work recorded (draws, copies, clears, resolves,
++/// indirect executions, queries, immediate writes, the layer's own passes).
++pub(crate) const NARROW_OTHER: u8 = 4;
++
++/// `LARP_BARRIER_NARROW=1`: a title barrier that only compute dispatches came before since the
++/// list's last full barrier (SyncBefore ALL-covering, SyncAfter ALL) waits for compute work only,
++/// instead of all work in flight: the title's buffer barriers reach the host as global barriers of
++/// ALL to ALL, which drain the card. Its SyncAfter is unchanged. Duplicate global barriers of one
++/// call are recorded once. Off unless asked (the B390 build's launcher asks).
++pub(crate) fn narrow_on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("LARP_BARRIER_NARROW").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
++        if on {
++            tracing::info!(
++                "barriers: compute-only stretches' title barriers wait for compute work only (LARP_BARRIER_NARROW=1; \
++                 flicker or broken shadows: set it to 0)"
++            );
++        }
++        on
++    })
++}
++
++/// `LARP_BARRIER_NARROW`: work recorded into `list` (a compute dispatch, or anything else).
++pub(crate) fn work(list: &HostList, compute: bool) {
++    if narrow_on() {
++        list.narrow_add(if compute { NARROW_COMPUTE } else { NARROW_OTHER });
++    }
++}
++
++/// Access before that compute work may have had: common, unordered access, constants, shader reads.
++const NARROW_ACCESS: u32 = ACCESS_UNORDERED_ACCESS | ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE;
++
++/// Whether SyncBefore `before` waits for every scope `bits` says could be in flight.
++fn narrow_covers(before: u32, bits: u8) -> bool {
++    if before & SYNC_ALL != 0 {
++        return true;
++    }
++    bits & NARROW_OTHER == 0 && before & (SYNC_COMPUTE_SHADING | SYNC_ALL_SHADING) != 0
++}
++
++/// One title call's global barriers, each once (in order).
++fn dedup_globals(kept: &mut Vec<Global>) {
++    let mut i = 1;
++    while i < kept.len() {
++        if kept[..i].contains(&kept[i]) {
++            kept.remove(i);
++        } else {
++            i += 1;
++        }
++    }
++}
++
++/// A title call's global barriers: narrowed where only compute dispatches came since the list's last
++/// full barrier; the list's bits set for the next call.
++fn narrow(list: &HostList, kept: &mut [Global]) {
++    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++    static CALLS: AtomicU64 = AtomicU64::new(0);
++    static NARROWED: AtomicU64 = AtomicU64::new(0);
++    let bits = list.narrow_bits();
++    let clean = bits & NARROW_CLEAN != 0;
++    let compute_only = clean && bits & NARROW_OTHER == 0 && bits & NARROW_COMPUTE != 0;
++    let mut narrowed = false;
++    if compute_only {
++        for g in kept.iter_mut() {
++            if g.sync[0] != SYNC_COMPUTE_SHADING
++                && g.sync[0] & (SYNC_ALL | SYNC_ALL_SHADING | SYNC_COMPUTE_SHADING) != 0
++                && g.access[0] & !NARROW_ACCESS == 0
++            {
++                g.sync[0] = SYNC_COMPUTE_SHADING;
++                narrowed = true;
++            }
++        }
++    }
++    // In flight before this call: what came since a full barrier, or anything.
++    let in_flight = if clean { bits & (NARROW_COMPUTE | NARROW_OTHER) } else { NARROW_OTHER };
++    let cleans = kept.iter().any(|g| g.sync[1] & SYNC_ALL != 0 && narrow_covers(g.sync[0], in_flight));
++    list.narrow_set(if cleans { NARROW_CLEAN } else if clean { bits } else { 0 });
++    let n = CALLS.fetch_add(1, Relaxed) + 1;
++    let m = NARROWED.fetch_add(u64::from(narrowed), Relaxed) + u64::from(narrowed);
++    if n % 200_000 == 0 {
++        tracing::info!(calls = n, narrowed = m, share = format_args!("{:.1} %", m as f64 * 100.0 / n as f64), "barriers: title calls narrowed to compute work so far (LARP_BARRIER_NARROW)");
++    }
++}
++
+ /// A legacy transition of the title's (`ResourceBarrier`) of title texture
+ /// `resource` from state `before` to `after`, of one subresource or all
+ /// (`u32::MAX`): the texture barrier between the layouts the specification
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index bb9c1e8..9149ac2 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -1671,6 +1671,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+     let mut ran = false;
+     let (title_depth, title_vectors) = (depth, vectors);
+     crate::list::with_state(title_list, |list, state| {
++        crate::barriers::work(list, false);
+         ran = true;
+         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
+         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index cc2d741..ad182cf 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -359,6 +359,16 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
+     }
+ }
+ 
++/// B390 build, `LARP_LIST_CUT_BYTES` (`crate::list::maybe_cut`): estimated
++/// command bytes of a pipeline bind (a stage's worth of hardware state on an
++/// Intel card), of a root signature or heap change (every root argument sent
++/// again), and of the root arguments one draw or dispatch changes. Kept on the
++/// high side: a list that runs past the first piece of its command memory is
++/// what the cut guards against.
++const CUT_PIPELINE: u32 = 1024;
++const CUT_ROOT: u32 = 512;
++const CUT_ARGUMENTS: u32 = 128;
++
+ /// What one title list has set, and what its host list was last given.
+ #[derive(Default)]
+ pub(crate) struct State {
+@@ -429,6 +439,11 @@ pub(crate) struct State {
+     host_pipeline: usize,
+     /// Last observed `HostList::rests()` count (`crate::mesh_rest`).
+     host_rests: u64,
++    /// Last observed `HostList::sig_rests()` count.
++    host_sig_rests: u64,
++    /// B390 build, `LARP_LIST_CUT_BYTES`: estimated command bytes the binds
++    /// recorded since [`State::take_cut_cost`].
++    cut_cost: u32,
+     /// Graphics, compute.
+     host_roots: [usize; 2],
+     /// The root arguments the host list has under those root signatures.
+@@ -2146,7 +2161,9 @@ impl State {
+             views,
+             host_pipeline,
+             host_rests,
++            host_sig_rests,
+             host_roots,
++            cut_cost,
+             sent: _,
+             host_heaps,
+             heap_tables,
+@@ -2208,6 +2225,8 @@ impl State {
+         views.reuse();
+         *host_pipeline = 0;
+         *host_rests = 0;
++        *host_sig_rests = 0;
++        *cut_cost = 0;
+         *host_roots = [0; 2];
+         *host_heaps = [0; 2];
+         *heap_tables = [(0, [0; 2], 0); 2];
+@@ -2716,6 +2735,7 @@ impl State {
+ 
+     fn set_again(&mut self, list: &HostList) {
+         self.host_rests = list.rests();
++        self.host_sig_rests = list.sig_rests();
+         self.host_pipeline = 0;
+         self.host_roots = [0; 2];
+         self.host_heaps = [0; 2];
+@@ -3087,6 +3107,12 @@ impl State {
+     /// The rest pipeline replaced a mesh pipeline on `list` since this state
+     /// last bound (`crate::mesh_rest`): re-bind pipeline, graphics root
+     /// signature, and topology (when `Mode::Draw` ran `IASetPrimitiveTopology`).
++    /// B390 build, `LARP_LIST_CUT_BYTES`: the estimated command bytes the
++    /// binds recorded since the last call (`crate::list::maybe_cut`).
++    pub(crate) fn take_cut_cost(&mut self) -> u32 {
++        std::mem::take(&mut self.cut_cost)
++    }
++
+     fn rested(&mut self, list: &HostList) {
+         let rests = list.rests();
+         if self.host_rests == rests {
+@@ -3094,7 +3120,14 @@ impl State {
+         }
+         self.host_rests = rests;
+         self.host_pipeline = 0;
+-        self.host_roots[0] = 0;
++        self.cut_cost += CUT_PIPELINE;
++        // (A rest on the mesh pipeline's own root signature, `LARP_MESH_REST=scoped`,
++        // leaves the root signature and its arguments bound.)
++        let sig_rests = list.sig_rests();
++        if self.host_sig_rests != sig_rests {
++            self.host_sig_rests = sig_rests;
++            self.host_roots[0] = 0;
++        }
+         if crate::mesh_rest::mode() == crate::mesh_rest::Mode::Draw && self.topology_set {
+             self.set_topology(list, self.topology);
+         }
+@@ -3120,10 +3153,16 @@ impl State {
+         CAST_USE.with_borrow_mut(CastUse::clear);
+         #[cfg(feature = "diagnostics")]
+         self.watch_picks(p, compute);
++        // (`LARP_LIST_CUT_BYTES`: the root arguments a draw or dispatch changes.)
++        self.cut_cost += CUT_ARGUMENTS;
+         // On Intel GPUs (`crate::mesh_rest`), never leave a mesh pipeline bound
+         // when switching heaps or leaving mesh for a non-mesh pipeline.
+-        if !p.mesh || self.host_heaps != self.heaps {
++        // With `LARP_MESH_REST=scoped`, a vertex graphics pipeline bound with the same
++        // heaps takes the mesh pipeline's place itself: no rest pipeline between them.
++        if self.host_heaps != self.heaps || (!p.mesh && (compute || !crate::mesh_rest::scoped())) {
+             list.leave_mesh();
++        } else if !p.mesh {
++            list.mesh_replaced();
+         }
+         self.rested(list);
+         // Heaps first: a root signature with directly indexed heaps must be
+@@ -3146,6 +3185,7 @@ impl State {
+             unsafe { l.SetDescriptorHeaps(&heaps[..n]) };
+             self.host_heaps = self.heaps;
+             self.host_roots = [0; 2];
++            self.cut_cost += CUT_ROOT;
+         }
+         let root = p.root.as_raw() as usize;
+         if self.host_roots[usize::from(compute)] != root {
+@@ -3159,6 +3199,8 @@ impl State {
+             }
+             self.host_roots[usize::from(compute)] = root;
+             self.sent.begin(compute);
++            // (Every root argument is sent again under it.)
++            self.cut_cost += CUT_ROOT;
+         }
+         // By host object: a title pipeline released and another made at its
+         // address is another host pipeline (the list keeps the old one).
+@@ -3166,8 +3208,9 @@ impl State {
+             // SAFETY: an open list and a live pipeline.
+             unsafe { l.SetPipelineState(&p.pso) };
+             self.host_pipeline = p.pso.as_raw() as usize;
++            self.cut_cost += CUT_PIPELINE;
+             if p.mesh {
+-                list.mesh_bound();
++                list.mesh_bound(&p.root);
+             }
+             list.used_pipeline(&p.name);
+             // The title may release the pipeline before it submits the list.
+diff --git a/crates/larp-gpu/src/fsr.rs b/crates/larp-gpu/src/fsr.rs
+index 8aeafd0..825cbb0 100644
+--- a/crates/larp-gpu/src/fsr.rs
++++ b/crates/larp-gpu/src/fsr.rs
+@@ -427,6 +427,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
+     let mut code = ffx::ERROR;
+     let mut ran = false;
+     crate::list::with_state(title_list, |list, state| {
++        crate::barriers::work(list, false);
+         ran = true;
+         // Time the dispatch as its own zone in the `LARP_CARD_TIMES` sums.
+         crate::cardzones::own(list, "layer: upscaler (FSR)");
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index ac4382e..389c5a4 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -2889,6 +2889,17 @@ pub(crate) struct HostList {
+     mesh_bound: std::sync::atomic::AtomicBool,
+     /// Number of times `crate::mesh_rest` replaced a mesh pipeline on this list.
+     mesh_rests: std::sync::atomic::AtomicU64,
++    /// B390 build: the graphics root signature (raw) bound with the current
++    /// mesh pipeline, for a rest pipeline made on the same root signature
++    /// (`crate::mesh_rest::record_kept`); 0 when not known.
++    mesh_root: std::sync::atomic::AtomicUsize,
++    /// B390 build: rests that changed the graphics root signature (the plain
++    /// rest pipeline's empty one): the draw state sends its roots again after
++    /// those only ([`HostList::sig_rests`]).
++    sig_rests: std::sync::atomic::AtomicU64,
++    /// B390 build, `LARP_BARRIER_NARROW` (`crate::barriers::narrow`): what was
++    /// recorded since the list's last full title barrier.
++    narrow: std::sync::atomic::AtomicU8,
+     /// How often the last use of a texture the list names changed
+     /// ([`HostList::uses_key`]), and how often to one that writes it
+     /// ([`HostList::texture_writes`]).
+@@ -7309,6 +7320,9 @@ impl Host {
+                 pass_state: std::sync::atomic::AtomicBool::new(false),
+                 mesh_bound: std::sync::atomic::AtomicBool::new(false),
+                 mesh_rests: std::sync::atomic::AtomicU64::new(0),
++                mesh_root: std::sync::atomic::AtomicUsize::new(0),
++                sig_rests: std::sync::atomic::AtomicU64::new(0),
++                narrow: std::sync::atomic::AtomicU8::new(0),
+                 uses_changed: std::sync::atomic::AtomicU64::new(0),
+                 texture_writes: std::sync::atomic::AtomicU64::new(0),
+                 prelude,
+@@ -11328,6 +11342,8 @@ impl HostList {
+         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+         self.pass_state.store(false, Ordering::Relaxed);
+         self.mesh_bound.store(false, Ordering::Relaxed);
++        self.mesh_root.store(0, Ordering::Relaxed);
++        self.narrow.store(0, Ordering::Relaxed);
+         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+         self.repeat.store(0, Ordering::Relaxed);
+@@ -11632,31 +11648,77 @@ impl HostList {
+         self.pass_state.load(Ordering::Relaxed) && self.pass_state.swap(false, Ordering::Relaxed)
+     }
+ 
+-    /// A mesh pipeline was just bound on this list (`crate::mesh_rest`).
+-    pub(crate) fn mesh_bound(&self) {
++    /// A mesh pipeline was just bound on this list (`crate::mesh_rest`), with
++    /// graphics root signature `root` (which the list keeps).
++    pub(crate) fn mesh_bound(&self, root: &ID3D12RootSignature) {
+         crate::mesh_rest::note_mesh_bind();
+         if crate::mesh_rest::mode() != crate::mesh_rest::Mode::Off {
++            use windows::core::Interface;
++            self.mesh_root.store(root.as_raw() as usize, Ordering::Relaxed);
+             self.mesh_bound.store(true, Ordering::Relaxed);
+         }
+     }
+ 
+     /// If a mesh pipeline is bound, replaces it with the plain vertex rest
+     /// pipeline (`crate::mesh_rest`) before other commands are recorded.
++    /// With `LARP_MESH_REST=scoped`, a rest pipeline made on the mesh
++    /// pipeline's own root signature, which keeps the root arguments bound.
+     pub(crate) fn leave_mesh(&self) {
+         if !self.mesh_bound.load(Ordering::Relaxed) || !self.mesh_bound.swap(false, Ordering::Relaxed) {
+             return;
+         }
+-        if crate::mesh_rest::record(&self.list) {
++        let root = self.mesh_root.swap(0, Ordering::Relaxed);
++        if crate::mesh_rest::mode() == crate::mesh_rest::Mode::Scoped
++            && root != 0
++            && crate::mesh_rest::record_kept(&self.list, root)
++        {
++            self.mesh_rests.fetch_add(1, Ordering::Relaxed);
++        } else if crate::mesh_rest::record(&self.list) {
+             self.mesh_rests.fetch_add(1, Ordering::Relaxed);
++            self.sig_rests.fetch_add(1, Ordering::Relaxed);
+         }
+         crate::mesh_rest::fence(&self.list);
+     }
+ 
++    /// `LARP_MESH_REST=scoped`: a graphics pipeline of the vertex kind is
++    /// about to be bound in place of the mesh pipeline, which unbinds it as a
++    /// rest pipeline would: nothing is recorded.
++    pub(crate) fn mesh_replaced(&self) {
++        if self.mesh_bound.swap(false, Ordering::Relaxed) {
++            self.mesh_root.store(0, Ordering::Relaxed);
++            crate::mesh_rest::note_replaced();
++        }
++    }
++
+     /// How many times `crate::mesh_rest` replaced a mesh pipeline on this list.
+     pub(crate) fn rests(&self) -> u64 {
+         self.mesh_rests.load(Ordering::Relaxed)
+     }
+ 
++    /// Of [`HostList::rests`], how many also changed the graphics root
++    /// signature (and so its root arguments).
++    pub(crate) fn sig_rests(&self) -> u64 {
++        self.sig_rests.load(Ordering::Relaxed)
++    }
++
++    /// `LARP_BARRIER_NARROW` (`crate::barriers::narrow`): what was recorded
++    /// since the list's last full title barrier.
++    pub(crate) fn narrow_bits(&self) -> u8 {
++        self.narrow.load(Ordering::Relaxed)
++    }
++
++    /// Adds `bits` to [`HostList::narrow_bits`].
++    pub(crate) fn narrow_add(&self, bits: u8) {
++        if self.narrow.load(Ordering::Relaxed) & bits != bits {
++            self.narrow.fetch_or(bits, Ordering::Relaxed);
++        }
++    }
++
++    /// Sets [`HostList::narrow_bits`].
++    pub(crate) fn narrow_set(&self, bits: u8) {
++        self.narrow.store(bits, Ordering::Relaxed);
++    }
++
+     /// At submission: the list that runs just before this one with the
+     /// fills done on the card ([`fill_late`]), if it has any. What it
+     /// reads goes into `noted`.
+@@ -16919,13 +16981,14 @@ impl Host {
+     /// into a buffer the CPU maps (`crate::heapfeed`'s direct feed). On a UMA adapter (an
+     /// integrated GPU, whose "card memory" is the PC's own) with GPU upload heaps, the copy
+     /// queue's path (title memory, into upload memory, then a copy the next submission waits
+-    /// for) moves every byte twice through the one memory both share, for nothing. Default on
+-    /// there; `LARP_DIRECT_FEED=0` keeps the copy queue.
++    /// for) moves every byte twice through the one memory both share, for nothing. Off unless
++    /// `LARP_DIRECT_FEED=1` (build 3: on a fixed route it was even overall and slower in the
++    /// city than the copy queue).
+     pub(crate) fn direct_feed(&self) -> bool {
+         static ON: OnceLock<bool> = OnceLock::new();
+         *ON.get_or_init(|| {
+-            if std::env::var_os("LARP_DIRECT_FEED").is_some_and(|v| v == "0") {
+-                tracing::info!("direct feed (B390 build): off (LARP_DIRECT_FEED=0)");
++            if !std::env::var_os("LARP_DIRECT_FEED").is_some_and(|v| v == "1") {
++                tracing::info!("direct feed (B390 build): off (LARP_DIRECT_FEED=1: on)");
+                 return false;
+             }
+             let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+@@ -17884,6 +17947,9 @@ pub(crate) mod pix_test_support {
+             pass_state: std::sync::atomic::AtomicBool::new(false),
+             mesh_bound: std::sync::atomic::AtomicBool::new(false),
+             mesh_rests: std::sync::atomic::AtomicU64::new(0),
++            mesh_root: std::sync::atomic::AtomicUsize::new(0),
++            sig_rests: std::sync::atomic::AtomicU64::new(0),
++            narrow: std::sync::atomic::AtomicU8::new(0),
+             uses_changed: std::sync::atomic::AtomicU64::new(0),
+             texture_writes: std::sync::atomic::AtomicU64::new(0),
+             prelude: OnceLock::new(),
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index e7f3a94..973098f 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -176,7 +176,11 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
+     let started = std::time::Instant::now();
+     // SAFETY: the title passes one of our lists.
+     let state = unsafe { &(*this.cast::<List>()).state };
+-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
++    {
++        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
++        f(list, &mut state);
++        charge_binds(this, &mut state);
++    }
+     #[cfg(feature = "diagnostics")]
+     crate::copystat::recorded(started);
+ }
+@@ -256,10 +260,22 @@ pub(crate) fn with_recording<R>(
+     let list = unsafe { &*this.cast::<List>() };
+     let host = list.host.as_ref()?;
+     host.leave_mesh();
++    crate::barriers::work(host, false);
+     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+     Some(f(host, &mut state))
+ }
+ 
++/// B390 build, `LARP_BARRIER_NARROW` (`crate::barriers::narrow`): work
++/// recorded into the title list's current host list, a compute dispatch or
++/// other work.
++fn mark_work(this: This, compute: bool) {
++    if crate::barriers::narrow_on()
++        && let Some(host) = host_list(this)
++    {
++        crate::barriers::work(host, compute);
++    }
++}
++
+ /// The host side of a submitted list, taken from it: a queue that waits
+ /// for a fence runs it later, and the title may reset the list meanwhile.
+ /// With it go the upload memory and the dynamic descriptor slots its
+@@ -365,14 +381,65 @@ fn list_cut_mesh() -> u32 {
+     })
+ }
+ 
++/// B390 build: the cut of [`list_cut`] by estimated command bytes instead of
++/// units (`LARP_LIST_CUT_BYTES`, `0`/unset: by units). A title call is
++/// charged what it records itself (a barrier, copy, clear, resolve or query
++/// [`CUT_CALL`] bytes, a draw or dispatch [`CUT_DRAW`] a unit), and after it
++/// what its binds recorded (`crate::draw::State::take_cut_cost`: pipelines,
++/// root signatures, heaps, root arguments); a list is cut before a call that
++/// could take it past the limit ([`CUT_RESERVE`]). So a run of draws that
++/// changes little fills a list with hundreds of them, where the units let
++/// every list have 64 whatever they change.
++pub(crate) fn list_cut_bytes() -> u32 {
++    static BYTES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++    *BYTES.get_or_init(|| {
++        let bytes = std::env::var("LARP_LIST_CUT_BYTES")
++            .ok()
++            .and_then(|v| v.trim().parse::<u32>().ok())
++            .unwrap_or(0);
++        if bytes > 0 {
++            tracing::info!(
++                bytes,
++                "title lists are cut into host lists by estimated command bytes (LARP_LIST_CUT_BYTES; 0: by units, LARP_LIST_CUT)"
++            );
++        }
++        bytes
++    })
++}
++
++/// [`list_cut_bytes`]: a title call that records a command of its own (one unit).
++const CUT_CALL: u32 = 1024;
++/// [`list_cut_bytes`]: a draw or dispatch, by unit (a mesh dispatch has more).
++const CUT_DRAW: u32 = 48;
++/// [`list_cut_bytes`]: room kept for the binds of the call being charged.
++const CUT_RESERVE: u32 = 4096;
++
++/// [`list_cut_bytes`]: what the binds of title list `this` recorded is charged to it.
++fn charge_binds(this: This, state: &mut crate::draw::State) {
++    let cost = state.take_cut_cost();
++    if cost > 0 && list_cut_bytes() > 0 && !this.is_null() {
++        // SAFETY: the title passes one of our lists; a list is recorded by
++        // one thread at a time; `cut_units` is not behind the state's lock.
++        unsafe {
++            let units = &raw mut (*this.cast_mut().cast::<List>()).cut_units;
++            *units = (*units).saturating_add(cost);
++        }
++    }
++}
++
+ static LONG_CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+ 
+ /// Cuts title list `this` onto a fresh host list when recording `units` more
+-/// work would reach [`list_cut`], keeping each host list (and its dedicated
+-/// allocator under `LARP_ALLOCATOR_PER_LIST`) inside the first piece of its
+-/// command memory.
++/// work would reach [`list_cut`] (or, by bytes, [`list_cut_bytes`]), keeping
++/// each host list (and its dedicated allocator under
++/// `LARP_ALLOCATOR_PER_LIST`) inside the first piece of its command memory.
+ fn maybe_cut(this: This, units: u32) {
+-    let limit = list_cut();
++    let bytes = list_cut_bytes();
++    let (limit, units, reserve) = if bytes > 0 {
++        (bytes, if units == 1 { CUT_CALL } else { units * CUT_DRAW }, CUT_RESERVE)
++    } else {
++        (list_cut(), units, 0)
++    };
+     if limit == 0 || this.is_null() {
+         return;
+     }
+@@ -380,7 +447,7 @@ fn maybe_cut(this: This, units: u32) {
+     // thread at a time and is not submitted while it records.
+     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+     let next = list.cut_units.saturating_add(units);
+-    if next < limit {
++    if next.saturating_add(reserve) < limit {
+         list.cut_units = next;
+         return;
+     }
+@@ -1348,6 +1415,7 @@ extern "system" fn copy_buffer_region(
+ ) {
+     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
+     maybe_cut(this, 1);
++    mark_work(this, false);
+     if let Some(list) = host_list(this)
+         && let Some(to) = buffer_range(dst, dst_offset, len)
+         && let Some(from) = buffer_range(src, src_offset, len)
+@@ -1378,6 +1446,7 @@ fn unlike(dst: This, src: This) -> bool {
+ extern "system" fn copy_resource(this: This, dst: This, src: This) {
+     let _zone = larp_tracy::zone_fine!("list: copy resource");
+     maybe_cut(this, 1);
++    mark_work(this, false);
+     let Some(list) = host_list(this) else {
+         return;
+     };
+@@ -1439,6 +1508,7 @@ extern "system" fn copy_texture_region(
+ ) {
+     let _zone = larp_tracy::zone_fine!("list: copy texture region");
+     maybe_cut(this, 1);
++    mark_work(this, false);
+     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
+     use windows::core::Interface;
+     const FOOTPRINT: u32 = 1;
+@@ -1791,6 +1861,7 @@ extern "system" fn resolve(
+ ) {
+     let _zone = larp_tracy::zone_fine!("list: resolve");
+     maybe_cut(this, 1);
++    mark_work(this, false);
+     if let Some(list) = host_list(this)
+         && let (Some(to), Some(from)) = (
+             crate::resource::host_resource(dst),
+@@ -1862,6 +1933,7 @@ extern "system" fn clear_rtv(
+ ) {
+     let _zone = larp_tracy::zone_fine!("list: clear");
+     maybe_cut(this, 1);
++    mark_work(this, false);
+     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
+     else {
+         return;
+@@ -1914,6 +1986,7 @@ extern "system" fn clear_dsv(
+ ) {
+     let _zone = larp_tracy::zone_fine!("list: clear");
+     maybe_cut(this, 1);
++    mark_work(this, false);
+     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
+     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
+     else {
+@@ -1960,6 +2033,7 @@ extern "system" fn clear_dsv(
+ /// are title memory, copied at submission like buffer copies (if mapped).
+ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+     let _zone = larp_tracy::zone_fine!("list: copy memory");
++    mark_work(this, false);
+     if let Some(list) = host_list(this)
+         && dst != 0
+         && src != 0
+@@ -2041,6 +2115,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
+ /// (`crate::query`).
+ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+     maybe_cut(this, 1);
++    mark_work(this, false);
+     if let Some(host) = host_list(this) {
+         crate::query::begin(host, heap, kind, index);
+     }
+@@ -2048,6 +2123,7 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+ 
+ /// `EndQuery(heap, type, index)`, likewise.
+ extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
++    mark_work(this, false);
+     if let Some(host) = host_list(this) {
+         crate::query::end(host, heap, kind, index);
+     }
+@@ -2075,6 +2151,7 @@ extern "system" fn resolve_queries(
+     offset: u64,
+ ) {
+     let _zone = larp_tracy::zone_fine!("list: resolve queries");
++    mark_work(this, false);
+     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
+     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
+         return;
+@@ -2158,6 +2235,10 @@ extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64
+         #[cfg(feature = "diagnostics")]
+         crate::barriers::sync_seen(list, false, flags, control, "a global barrier ALL>ALL access COMMON>COMMON");
+         crate::barriers::sync_wait(list);
++        // (It waits for everything before it: `LARP_BARRIER_NARROW` starts clean.)
++        if crate::barriers::narrow_on() {
++            list.narrow_set(crate::barriers::NARROW_CLEAN);
++        }
+         #[cfg(feature = "diagnostics")]
+         crate::barriers::title_ordered_indirect(list);
+     }
+@@ -2425,6 +2506,7 @@ mod state {
+         let _zone = larp_tracy::zone_fine!("list: draw");
+         super::count_draw();
+         super::maybe_cut(this, 4);
++        super::mark_work(this, false);
+         with_state(this, |list, s| {
+             s.draw(list, vertices, instances, first, first_instance)
+         });
+@@ -2433,12 +2515,14 @@ mod state {
+         let _zone = larp_tracy::zone_fine!("list: dispatch");
+         super::count_dispatch();
+         super::maybe_cut(this, 4);
++        super::mark_work(this, true);
+         with_state(this, |list, s| s.dispatch(list, x, y, z, false));
+     }
+     /// `DispatchX`; `threads`: x, y and z count threads.
+     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
+         super::count_dispatch();
+         super::maybe_cut(this, 4);
++        super::mark_work(this, true);
+         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
+     }
+     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
+@@ -2451,6 +2535,7 @@ mod state {
+             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
+         }
+         super::maybe_cut(this, super::list_cut_mesh());
++        super::mark_work(this, false);
+         with_state(this, |list, s| s.dispatch_mesh(list, x));
+     }
+     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
+@@ -2471,6 +2556,7 @@ mod state {
+             return;
+         }
+         super::maybe_cut(this, super::list_cut_mesh());
++        super::mark_work(this, false);
+         with_state(this, |list, s| s.dispatch_mesh(list, x));
+     }
+     pub(super) extern "system" fn draw_indexed(
+@@ -2484,6 +2570,7 @@ mod state {
+         let _zone = larp_tracy::zone_fine!("list: draw");
+         super::count_draw();
+         super::maybe_cut(this, 4);
++        super::mark_work(this, false);
+         with_state(this, |list, s| {
+             s.draw_indexed(list, indices, instances, first, base, first_instance)
+         });
+@@ -2531,6 +2618,9 @@ extern "system" fn execute_indirect(
+         const MESH: u32 = 10;
+         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+         maybe_cut(this, if kind == MESH { list_cut_mesh() } else { 4 });
++        // (An indirect dispatch's arguments are clamped by a pass of the
++        // layer's: compute too.)
++        mark_work(this, kind == DISPATCH);
+         with_state(this, |list, s| {
+             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+             if kind != DISPATCH {
+@@ -2788,6 +2878,7 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
+ /// submissions are sent ahead (`crate::host::late`): a submission that
+ /// runs at once has nothing in the air for a queue to wait behind.
+ fn write_value(this: This, address: u64, what: Written, bytes: usize) {
++    mark_work(this, false);
+     if address != 0 && crate::host::late() && host_list(this).is_some() && waited(address, bytes) {
+         crate::queues::write(crate::queues::WRITE_WAITED);
+         end_at_write(this, address, what, bytes);
+@@ -2817,6 +2908,7 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
+     if address == 0 {
+         return;
+     }
++    mark_work(this, false);
+     if let Some(list) = host_list(this) {
+         defer_write_on(list, address, what, bytes);
+         return;
+diff --git a/crates/larp-gpu/src/mesh_rest.rs b/crates/larp-gpu/src/mesh_rest.rs
+index 155ab8f..f42f432 100644
+--- a/crates/larp-gpu/src/mesh_rest.rs
++++ b/crates/larp-gpu/src/mesh_rest.rs
+@@ -11,11 +11,16 @@
+ //!
+ //! `LARP_MESH_REST`: `off`/`0` (never), `bind`/`1`/`on` (bind the rest
+ //! pipeline), `draw`/`2` (bind it and draw one clipped point, for drivers that
+-//! only take in a pipeline at a draw). Default: `bind` on an Intel card
+-//! (`0x8086`), `off` on others.
++//! only take in a pipeline at a draw), `scoped`/`3` (B390 build: as `bind`,
++//! but a vertex graphics pipeline bound next takes the mesh pipeline's place
++//! with no rest pipeline between them, and the rest pipeline is made on the
++//! mesh pipeline's own root signature, so the root signature and its
++//! arguments stay bound and are not sent again). Default: `bind` on an Intel
++//! card (`0x8086`), `off` on others.
+ 
+-use std::sync::OnceLock;
++use std::collections::HashMap;
+ use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{OnceLock, RwLock};
+ 
+ use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+ use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_POINTLIST, ID3DBlob};
+@@ -24,20 +29,26 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+ use windows::core::s;
+ 
+ /// Since the last frame line: mesh pipelines bound on host lists, rest
+-/// pipelines bound, and rest draws ([`line`]).
+-static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
++/// pipelines bound, rest draws, rests on the mesh pipeline's root signature,
++/// and mesh pipelines a vertex pipeline replaced ([`line`]).
++static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+ 
+ /// A mesh pipeline was bound on a host list.
+ pub(crate) fn note_mesh_bind() {
+     COUNTS[0].fetch_add(1, Ordering::Relaxed);
+ }
+ 
++/// A vertex graphics pipeline took a mesh pipeline's place ([`Mode::Scoped`]).
++pub(crate) fn note_replaced() {
++    COUNTS[4].fetch_add(1, Ordering::Relaxed);
++}
++
+ /// Logs per-frame mesh and rest bind counts alongside the frame-rate line.
+ pub(crate) fn line(frames: f64) {
+-    let [mesh, rests, draws] = [0, 1, 2].map(|i| COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
++    let [mesh, rests, draws, kept, replaced] = [0, 1, 2, 3, 4].map(|i| COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+     if mode() != Mode::Off && mesh + rests > 0.0 {
+         tracing::info!(
+-            "mesh pipelines per frame (LARP_MESH_REST={:?}): {mesh:.1} bound, {rests:.1} rest pipelines bound ({draws:.1} with a draw)",
++            "mesh pipelines per frame (LARP_MESH_REST={:?}): {mesh:.1} bound, {rests:.1} rest pipelines bound ({draws:.1} with a draw, {kept:.1} on the mesh root signature), {replaced:.1} replaced by a vertex pipeline",
+             mode()
+         );
+     }
+@@ -49,6 +60,7 @@ pub(crate) enum Mode {
+     Off,
+     Bind,
+     Draw,
++    Scoped,
+ }
+ 
+ /// [`Mode`], from `LARP_MESH_REST` or the host GPU vendor.
+@@ -59,6 +71,7 @@ pub(crate) fn mode() -> Mode {
+             Some("off" | "0") => Mode::Off,
+             Some("bind" | "1" | "on") => Mode::Bind,
+             Some("draw" | "2") => Mode::Draw,
++            Some("scoped" | "3") => Mode::Scoped,
+             _ if crate::host::is_intel() => Mode::Bind,
+             _ => Mode::Off,
+         };
+@@ -69,6 +82,110 @@ pub(crate) fn mode() -> Mode {
+     })
+ }
+ 
++/// [`Mode::Scoped`].
++pub(crate) fn scoped() -> bool {
++    mode() == Mode::Scoped
++}
++
++/// The vertex shader of [`SOURCE`] without a root signature of its own, for
++/// rest pipelines made on the title's root signatures.
++const SOURCE_PLAIN: &str = r#"
++float4 vs(uint id : SV_VertexID) : SV_Position { return float4(2, 2, 2, 1); }
++"#;
++
++/// Rest pipelines by graphics root signature (raw), each holding the root
++/// signature so its address is not another's; `None` where one could not be
++/// made.
++type Kept = HashMap<usize, Option<(ID3D12RootSignature, ID3D12PipelineState)>>;
++
++/// [`Mode::Scoped`]: records the rest pipeline made on graphics root signature
++/// `root` (raw; the list keeps it, and it is bound), which leaves the root
++/// signature and its arguments as they are. False if there is none (the
++/// caller records the plain one, [`record`]).
++pub(crate) fn record_kept(list: &ID3D12GraphicsCommandList, root: usize) -> bool {
++    use windows::core::Interface;
++    static KEPT: OnceLock<RwLock<Kept>> = OnceLock::new();
++    let kept = KEPT.get_or_init(Default::default);
++    let found = kept.read().unwrap_or_else(|e| e.into_inner()).get(&root).map(|k| k.as_ref().map(|(_, pso)| pso.clone()));
++    let pso = match found {
++        Some(pso) => pso,
++        None => {
++            let mut map = kept.write().unwrap_or_else(|e| e.into_inner());
++            map.entry(root)
++                .or_insert_with(|| {
++                    let raw = root as *mut core::ffi::c_void;
++                    // SAFETY: a live root signature the list keeps (`HostList::mesh_bound`).
++                    let sig = unsafe { ID3D12RootSignature::from_raw_borrowed(&raw) }.cloned()?;
++                    match make_kept(&sig) {
++                        Ok(pso) => Some((sig, pso)),
++                        Err(e) => {
++                            tracing::warn!(error = %e, "no rest pipeline on a mesh root signature: the plain one is used for it");
++                            None
++                        }
++                    }
++                })
++                .as_ref()
++                .map(|(_, pso)| pso.clone())
++        }
++    };
++    let Some(pso) = pso else { return false };
++    // SAFETY: an open list and a live pipeline on the bound root signature.
++    unsafe { list.SetPipelineState(&pso) };
++    COUNTS[1].fetch_add(1, Ordering::Relaxed);
++    COUNTS[3].fetch_add(1, Ordering::Relaxed);
++    true
++}
++
++fn make_kept(root: &ID3D12RootSignature) -> windows::core::Result<ID3D12PipelineState> {
++    static VS: OnceLock<Option<Vec<u8>>> = OnceLock::new();
++    let device = &crate::host::host().ok_or_else(windows::core::Error::empty)?.device;
++    let vs = VS
++        .get_or_init(|| {
++            let mut code: Option<ID3DBlob> = None;
++            // SAFETY: the source and names live through the call; the blob's
++            // bytes are copied while it lives.
++            unsafe {
++                D3DCompile(
++                    SOURCE_PLAIN.as_ptr().cast(),
++                    SOURCE_PLAIN.len(),
++                    s!("mesh_rest_plain"),
++                    None,
++                    None,
++                    s!("vs"),
++                    s!("vs_5_1"),
++                    0,
++                    0,
++                    &mut code,
++                    None,
++                )
++                .ok()?;
++                let blob = code?;
++                Some(std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec())
++            }
++        })
++        .as_ref()
++        .ok_or_else(windows::core::Error::empty)?;
++    // SAFETY: the root signature and bytecode live through the call.
++    unsafe {
++        let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
++            pRootSignature: std::mem::transmute_copy(root),
++            VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr().cast(), BytecodeLength: vs.len() },
++            SampleMask: u32::MAX,
++            RasterizerState: D3D12_RASTERIZER_DESC {
++                FillMode: D3D12_FILL_MODE_SOLID,
++                CullMode: D3D12_CULL_MODE_NONE,
++                DepthClipEnable: true.into(),
++                ..Default::default()
++            },
++            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT,
++            NumRenderTargets: 0,
++            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++            ..Default::default()
++        };
++        device.CreateGraphicsPipelineState(&desc)
++    }
++}
++
+ /// A vertex shader alone, with an empty root signature; its one point is
+ /// outside the clip volume.
+ const SOURCE: &str = r#"
+diff --git a/crates/larp-gpu/src/xess.rs b/crates/larp-gpu/src/xess.rs
+index 88228b2..5d5571f 100644
+--- a/crates/larp-gpu/src/xess.rs
++++ b/crates/larp-gpu/src/xess.rs
+@@ -634,6 +634,7 @@ pub(crate) fn dispatch(ctx: &Context, ffx_flags: u32, title_list: This, inp: Inp
+     let mut ran = false;
+ 
+     crate::list::with_state(title_list, |list, state| {
++        crate::barriers::work(list, false);
+         ran = true;
+         let found = (
+             crate::dlss::input_resource(list, inp.color),
+-- 
+2.56.1.windows.2
+
