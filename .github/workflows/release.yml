@@ -64,7 +64,9 @@ jobs:
           Copy-Item README.md, LICENSE.txt, CHANGES-b390.txt $out -Force
           Copy-Item patches "$out\patches" -Recurse -Force
           Push-Location $out
-          Get-ChildItem -Recurse -File | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash, (Resolve-Path $_.FullName -Relative) } | Out-File SHA256SUMS.txt -Encoding ascii
+          $sums = @(Get-ChildItem -Recurse -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash, (Resolve-Path $_.FullName -Relative) })
+          $sums | Out-File ..\SHA256SUMS.tmp -Encoding ascii
+          Move-Item ..\SHA256SUMS.tmp SHA256SUMS.txt -Force
           Pop-Location
           Push-Location dist
           tar -a -c -f "$name.zip" $name
